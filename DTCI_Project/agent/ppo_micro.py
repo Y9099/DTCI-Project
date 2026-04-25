@@ -7,15 +7,15 @@ from types_def import MicroState
 from config import CONFIG
 
 
-class MicroPPOActor(nn.Module):
-    """微观时间尺度 t 的 PPO Actor 网络 (Eq. 17, 18)"""
+class MicroPPONetwork(nn.Module):
+    """微观时间尺度 t 的 PPO Actor-Critic 网络"""
 
     def __init__(self):
         super().__init__()
         self.V = CONFIG["num_vehicles"]
         self.L = CONFIG["num_rsus"]
+        self.alpha_min = CONFIG.get("alpha_min", 0.1)  # 引入下限
 
-        # 计算 state 平铺后的总维度
         state_dim = (self.V * self.L * 2) + (self.V * 3) + (self.L * 2)
 
         self.shared_mlp = nn.Sequential(
@@ -25,15 +25,12 @@ class MicroPPOActor(nn.Module):
             nn.ReLU()
         )
 
-        # 连续动作分支 (视觉压缩率 Alpha)
         self.alpha_mu = nn.Linear(128, self.V)
         self.alpha_sigma = nn.Linear(128, self.V)
-
-        # 离散动作分支 (KV Cache迁移 X_mig)
         self.mig_logits = nn.Linear(128, self.V * 2)
+        self.critic_head = nn.Linear(128, 1)
 
     def flatten_state(self, state: MicroState) -> torch.Tensor:
-        """把字典形式的状态平铺为一维向量，供 MLP 处理"""
         batch_size = state.sinr.shape[0]
         components = [
             state.sinr.view(batch_size, -1),
@@ -50,13 +47,17 @@ class MicroPPOActor(nn.Module):
         x = self.flatten_state(state)
         features = self.shared_mlp(x)
 
-        # 构造 Alpha 的正态分布
-        mu = torch.sigmoid(self.alpha_mu(features))  # 均值在 (0, 1) 之间
-        sigma = F.softplus(self.alpha_sigma(features)) + 1e-4
+        # ====== 严格约束动作的物理边界，防止越界造成的概率爆炸 ======
+        mu_raw = torch.sigmoid(self.alpha_mu(features))
+        mu = mu_raw * (1.0 - self.alpha_min) + self.alpha_min  # 强制映射到 [0.1, 1.0]
+
+        # ====== 提高 sigma 下限至 0.05，防止塌缩成确定性动作 ======
+        sigma = F.softplus(self.alpha_sigma(features)) + 0.05
         alpha_dist = Normal(mu, sigma)
 
-        # 构造迁移决策的类别分布 (0 或者是 1)
         logits = self.mig_logits(features).view(-1, self.V, 2)
         mig_dist = Categorical(logits=logits)
 
-        return alpha_dist, mig_dist
+        state_value = self.critic_head(features)
+
+        return alpha_dist, mig_dist, state_value
